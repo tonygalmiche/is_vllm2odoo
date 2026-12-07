@@ -340,13 +340,16 @@ class IsSearchGeneral(models.Model):
             "  pour récupérer tous les enregistrements avec une date valide. "
             "- N'ajoute des filtres de date que si la demande mentionne explicitement une période spécifique "
             "  (ex: 'ce mois', 'cette année', 'dernier trimestre', 'depuis 2019', 'depuis janvier', etc.). "
+            "IMPORTANT pour 'depuis' : "
+            "- 'depuis' donne UNIQUEMENT une date de début (>=), JAMAIS de date de fin : "
+            "  la période va jusqu'à aujourd'hui, même si la demande est par mois ou par année. "
+            "- 'depuis 2019' signifie [('create_date', '>=', '2019-01-01')], "
+            "  PAS ('create_date', '<', '2020-01-01') en plus. "
+            "- 'depuis le 01/01/2025' signifie [('create_date', '>=', '2025-01-01')], "
+            "  PAS ('create_date', '<', '2026-01-01') ni ('create_date', '<=', '2025-12-31') en plus. "
+            "- 'depuis janvier' signifie >= le 1er janvier de l'année en cours. "
+            "- Utilise l'année exacte mentionnée : 'depuis 2019' NE signifie PAS >= '2018-01-01'. "
          ) % fields.Date.today().strftime('%Y-%m-%d')
-
-        #    "IMPORTANT pour 'depuis XXXX' : "
-        #     "- 'depuis 2019' signifie >= '2019-01-01' (premier jour de 2019) "
-        #     "- 'depuis janvier' signifie >= 'XXXX-01-01' (premier jour de janvier de l'année en cours) "
-        #     "- 'depuis le 15 mars' signifie >= 'XXXX-03-15' "
-        #     "- Attention : 'depuis 2019' NE signifie PAS >= '2018-01-01', utilise l'année exacte mentionnée."
 
 
 
