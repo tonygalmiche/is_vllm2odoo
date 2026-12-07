@@ -183,14 +183,33 @@ class IsSearchGeneral(models.Model):
                     sel = fobj.selection
                     if callable(sel):
                         sel = sel(model_obj)
-                    sel_str = ', '.join("'%s'" % s[0] for s in sel[:20])
+                    # Clé et libellé : l'utilisateur écrit le libellé (« Soldé »), le domaine attend la clé ('solde')
+                    sel_str = ', '.join("'%s' (%s)" % (s[0], s[1]) for s in sel[:20])
                     info += " [%s]" % sel_str
                 except Exception:
                     pass
             if ftype in ('many2one', 'one2many', 'many2many'):
                 info += " -> %s" % (fobj.comodel_name or '')
+            if ftype in ('many2one', 'many2many'):
+                info += self._get_valeurs_table_liee(fobj.comodel_name)
             fields_desc.append(info)
         return '\n'.join(fields_desc)
+
+    def _get_valeurs_table_liee(self, comodel_name, limite=20):
+        """Id et nom des enregistrements d'une petite table liée (sites, types…),
+        pour que l'IA utilise le bon id au lieu d'un nom approximatif ou d'un id inventé."""
+        if not comodel_name or comodel_name not in self.env:
+            return ""
+        comodel = self.env[comodel_name].sudo()
+        try:
+            if comodel.search_count([]) > limite:
+                return ""
+            valeurs = comodel.search([]).name_get()
+        except Exception:
+            return ""
+        if not valeurs:
+            return ""
+        return " {valeurs : %s}" % ', '.join("%s=%s" % (rid, nom) for rid, nom in valeurs)
 
     def _extract_text_from_response(self, response_text, marker=None):
         """Extrait un texte depuis la réponse VLLM (bloc code ou texte brut)."""
@@ -322,6 +341,13 @@ class IsSearchGeneral(models.Model):
             "  Odoo résout automatiquement le name_search sur les many2one avec ilike. "
             "- NE JAMAIS utiliser '=' avec une valeur texte sur un many2one. "
             "- '=' sur un many2one attend un ID numérique. "
+            "- Quand la liste {valeurs : id=nom, ...} d'un champ est donnée, utilise l'ID de cette liste "
+            "  (ex: site Gray -> ('site_id', '=', 1)). "
+            "- NE JAMAIS inventer un ID : sans liste de valeurs, filtre par le nom avec 'ilike' "
+            "  (ex: responsable Benoît -> ('resp_essai_id', 'ilike', 'benoit')). "
+            "- Sites Plastigray : Gray, ST-Brice (Saint-Brice, STB), Plasti-ka (PK, Tunisie). "
+            "- Pour un champ selection, utilise la clé entre apostrophes, pas le libellé entre parenthèses "
+            "  (ex: [... 'solde' (Soldé) ...] -> ('state', '=', 'solde')). "
             "Pour les dates, utilise UNIQUEMENT datetime.datetime et datetime.timedelta. "
             "La date du jour est : %s. "
             "IMPORTANT pour les calculs de dates : "
