@@ -227,6 +227,63 @@ class IsSearchGeneral(models.Model):
                             'error': "Chaque condition doit avoir 3 éléments. Trouvé : %s" % str(item)}
         return {'valid': True, 'domain': domain_str, 'error': ''}
 
+    def _get_champ_final(self, model_name, chemin):
+        """Retourne le champ au bout d'un chemin (ex: 'bom_line_ids.product_id'), ou None."""
+        model = self.env[model_name]
+        field = None
+        for nom in chemin.split('.'):
+            field = model._fields.get(nom)
+            if field is None:
+                return None
+            if field.relational:
+                model = self.env[field.comodel_name]
+        return field
+
+    def _corriger_codes(self, model_name, domain_str):
+        """Code de la question (n° de moule, code client, code article…) mis par l'IA
+        à la place d'un id technique : ('moule_id', '=', 2937) devient
+        ('moule_id', 'ilike', '2937'), et ('id', '=', 2660) devient ('name', 'ilike', '2660').
+        Seuls les nombres présents dans la question sont corrigés."""
+        try:
+            domain = safe_eval(domain_str, {'datetime': datetime, 'context_today': datetime.datetime.now})
+        except Exception:
+            return domain_str
+        if not isinstance(domain, list) or model_name not in self.env:
+            return domain_str
+        # Nombres de la question, avec leur écriture d'origine (zéros à gauche)
+        nombres = {int(n): n for n in re.findall(r'\d+', self.question or '')}
+        rec_name = self.env[model_name]._rec_name or 'name'
+        nouveau = []
+        modifie = False
+        for item in domain:
+            if isinstance(item, (list, tuple)) and len(item) == 3 and isinstance(item[0], str):
+                champ, operateur, valeur = item
+                valeurs = list(valeur) if isinstance(valeur, (list, tuple)) else [valeur]
+                codes = valeurs and all(
+                    isinstance(v, int) and not isinstance(v, bool) and v in nombres for v in valeurs
+                )
+                if codes and operateur in ('=', '!=', 'in', 'not in'):
+                    cible = None
+                    if champ == 'id':
+                        cible = rec_name
+                    else:
+                        field = self._get_champ_final(model_name, champ)
+                        if field is not None and field.type in ('many2one', 'many2many'):
+                            cible = champ
+                    if cible:
+                        negatif = operateur in ('!=', 'not in')
+                        op = 'not ilike' if negatif else 'ilike'
+                        # Plusieurs codes : OU (ou ET pour une exclusion) entre les conditions
+                        nouveau.extend(['&' if negatif else '|'] * (len(valeurs) - 1))
+                        nouveau.extend((cible, op, nombres[v]) for v in valeurs)
+                        modifie = True
+                        continue
+            nouveau.append(item)
+        if not modifie:
+            return domain_str
+        _logger.info("Recherche générale [%s] codes corrigés : %s -> %s", self.name, domain_str, nouveau)
+        return repr(nouveau)
+
     def _ask_vllm_for_model(self):
         """Demande à VLLM d'identifier le modèle Odoo correspondant à la question."""
         self.ensure_one()
@@ -456,7 +513,7 @@ class IsSearchGeneral(models.Model):
                 "Domaine proposé :\n%s" % (validation['error'], domain_str)
             )
 
-        self.domain = validation['domain']
+        self.domain = self._corriger_codes(model_name, validation['domain'])
         elapsed = time.time() - start
         self.temps_reponse = round(elapsed, 1)
 
@@ -578,7 +635,7 @@ class IsSearchGeneral(models.Model):
                 "Domaine proposé :\n%s" % (validation['error'], domain_str)
             )
 
-        self.domain = validation['domain']
+        self.domain = self._corriger_codes(model_name, validation['domain'])
         
         # Étape 2 : Recalculer le group_by si view_type est graph/pivot
         if self.view_type in ('graph', 'pivot'):
