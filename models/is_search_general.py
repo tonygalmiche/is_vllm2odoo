@@ -169,12 +169,21 @@ class IsSearchGeneral(models.Model):
         return "\n\nContexte métier de l'entreprise (vocabulaire, sites, correspondances) :\n%s" % contexte
 
     def _get_installed_models_list(self):
-        """Retourne la liste des modèles installés avec leur description."""
+        """Retourne la liste des modèles installés avec leur description.
+        Seuls les modèles qui ont au moins un enregistrement dans la base sont proposés à l'IA :
+        elle ne peut pas choisir un modèle vide (données dans une autre base, module non utilisé),
+        et le prompt est plus court."""
         models = self.env['ir.model'].sudo().search([
             ('transient', '=', False),
         ], order='model')
         lines = []
         for m in models:
+            model_obj = self.env.get(m.model)
+            if model_obj is None or model_obj._abstract or not model_obj._auto or not model_obj._table:
+                continue
+            self.env.cr.execute('SELECT 1 FROM "%s" LIMIT 1' % model_obj._table)
+            if not self.env.cr.fetchone():
+                continue
             lines.append('%s (%s)' % (m.model, m.name))
         return '\n'.join(lines)
 
@@ -523,6 +532,13 @@ class IsSearchGeneral(models.Model):
         self.ensure_one()
         if not self.question:
             raise UserError("Veuillez saisir une recherche.")
+        # Un seul mot (« presse », « modification ») : nom de menu ou mot isolé, pas une recherche
+        if len(re.findall(r'\w+', self.question)) < 2:
+            raise UserError(
+                "Cette demande est trop courte pour une recherche.\n\n"
+                "Décrivez ce que vous cherchez, avec un critère : "
+                "par exemple « FNC de 2025 pour Gray » ou « OT du moule 2937 en 2026 »."
+            )
 
         start = time.time()
         model_name = None
@@ -542,6 +558,7 @@ class IsSearchGeneral(models.Model):
             # Nettoyer la réponse (enlever les éventuels retours à la ligne, espaces, etc.)
             candidate = response.split('\n')[0].strip().strip('`').strip()
 
+
             # Vérifier que le modèle existe
             model_rec = self.env['ir.model'].sudo().search([('model', '=', candidate)], limit=1)
             if not model_rec and candidate.startswith('is.'):
@@ -555,6 +572,16 @@ class IsSearchGeneral(models.Model):
                     "Réponse VLLM :\n%s\n\n"
                     "Vous pouvez sélectionner le modèle manuellement." % (candidate, response)
                 )
+            # Modèle sans aucun enregistrement : données probablement dans une autre base
+            model_obj = self.env[candidate]
+            if model_obj._auto and model_obj._table and not model_obj._abstract:
+                self.env.cr.execute('SELECT 1 FROM "%s" LIMIT 1' % model_obj._table)
+                if not self.env.cr.fetchone():
+                    raise UserError(
+                        "Aucune donnée « %s » dans cette base.\n\n"
+                        "Vérifiez que vous êtes dans la bonne base, ou reformulez la recherche."
+                        % (model_rec.name or candidate)
+                    )
             self.model_id = model_rec.id
             model_name = candidate
 
@@ -647,11 +674,22 @@ class IsSearchGeneral(models.Model):
 
         if count == 0:
             return {
-                'type': 'ir.actions.act_window',
-                'res_model': 'is.search.general',
-                'res_id': self.id,
-                'view_mode': 'form',
-                'target': 'current',
+                'type': 'ir.actions.client',
+                'tag': 'display_notification',
+                'params': {
+                    'title': "Aucun résultat",
+                    'message': "Aucun enregistrement ne correspond. Vérifiez le domaine proposé "
+                               "ou reformulez la recherche (période, nom, code…).",
+                    'type': 'warning',
+                    'sticky': False,
+                    'next': {
+                        'type': 'ir.actions.act_window',
+                        'res_model': 'is.search.general',
+                        'res_id': self.id,
+                        'view_mode': 'form',
+                        'target': 'current',
+                    },
+                },
             }
 
         # Étape 6 : Ouvrir la vue appropriée avec le domaine calculé
