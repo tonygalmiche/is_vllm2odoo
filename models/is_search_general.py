@@ -9,6 +9,10 @@ from odoo.tools.safe_eval import safe_eval, datetime
 
 _logger = logging.getLogger(__name__)
 
+# Température de l'IA pour la recherche générale : 0 pour une réponse reproductible
+# (même question, même domaine). Celle de la société (0,7) reste utilisée par le chat.
+TEMPERATURE_RECHERCHE = 0
+
 
 class IsSearchGeneral(models.Model):
     _name = 'is.search.general'
@@ -154,6 +158,15 @@ class IsSearchGeneral(models.Model):
                 )
                 record['domain'] = False
         return result
+
+    def _get_contexte_metier(self):
+        """Contexte propre à l'entreprise (vocabulaire, sites, correspondances avec les modèles),
+        saisi dans le paramètre système is_vllm2odoo.contexte_metier, ajouté aux consignes de l'IA."""
+        contexte = self.env['ir.config_parameter'].sudo().get_param('is_vllm2odoo.contexte_metier') or ''
+        contexte = contexte.strip()
+        if not contexte:
+            return ''
+        return "\n\nContexte métier de l'entreprise (vocabulaire, sites, correspondances) :\n%s" % contexte
 
     def _get_installed_models_list(self):
         """Retourne la liste des modèles installés avec leur description."""
@@ -303,6 +316,27 @@ class IsSearchGeneral(models.Model):
         _logger.info("Recherche générale [%s] codes corrigés : %s -> %s", self.name, domain_str, nouveau)
         return repr(nouveau)
 
+    def _corriger_depuis(self, domain_str):
+        """« depuis le 01/01/2025 » : l'IA ajoute souvent une date de fin (fin de l'année),
+        surtout avec « par mois ». Si la question contient « depuis » sans borne de fin
+        (« jusqu'au »…), la date de fin est retirée. Seulement pour un domaine en ET simple."""
+        question = (self.question or '').lower()
+        if 'depuis' not in question or re.search(r"jusqu|\bau \d|\bà \d|\bet le \d", question):
+            return domain_str
+        try:
+            domain = safe_eval(domain_str, {'datetime': datetime, 'context_today': datetime.datetime.now})
+        except Exception:
+            return domain_str
+        if not isinstance(domain, list) or any(item in ('|', '!') for item in domain):
+            return domain_str
+        conditions = [tuple(item) for item in domain if isinstance(item, (list, tuple)) and len(item) == 3]
+        champs_debut = {c[0] for c in conditions if c[1] in ('>=', '>')}
+        nouveau = [c for c in conditions if not (c[1] in ('<', '<=') and c[0] in champs_debut)]
+        if len(nouveau) == len(conditions):
+            return domain_str
+        _logger.info("Recherche générale [%s] « depuis » sans date de fin : %s -> %s", self.name, domain_str, nouveau)
+        return repr(nouveau)
+
     def _ask_vllm_for_model(self):
         """Demande à VLLM d'identifier le modèle Odoo correspondant à la question."""
         self.ensure_one()
@@ -311,7 +345,7 @@ class IsSearchGeneral(models.Model):
             "Tu es un expert Odoo 16. On te donne une demande utilisateur et la liste des modèles Odoo installés. "
             "Tu dois identifier le modèle Odoo le plus pertinent pour répondre à la demande. "
             "Réponds UNIQUEMENT avec le nom technique du modèle (ex: account.move), sans aucune explication."
-        )
+        ) + self._get_contexte_metier()
         prompt = (
             "Demande de l'utilisateur :\n%s\n\n"
             "Liste des modèles Odoo installés :\n%s\n\n"
@@ -319,7 +353,7 @@ class IsSearchGeneral(models.Model):
         ) % (self.question, models_list)
 
         vllm = self.env['is.vllm']
-        result = vllm.vllm_send_prompt(prompt, system_prompt=system_prompt)
+        result = vllm.vllm_send_prompt(prompt, system_prompt=system_prompt, temperature=TEMPERATURE_RECHERCHE)
         return result
 
     def _ask_vllm_for_domain(self, model_name):
@@ -345,7 +379,6 @@ class IsSearchGeneral(models.Model):
             "  (ex: site Gray -> ('site_id', '=', 1)). "
             "- NE JAMAIS inventer un ID : sans liste de valeurs, filtre par le nom avec 'ilike' "
             "  (ex: responsable Benoît -> ('resp_essai_id', 'ilike', 'benoit')). "
-            "- Sites Plastigray : Gray, ST-Brice (Saint-Brice, STB), Plasti-ka (PK, Tunisie). "
             "- Pour un champ selection, utilise la clé entre apostrophes, pas le libellé entre parenthèses "
             "  (ex: [... 'solde' (Soldé) ...] -> ('state', '=', 'solde')). "
             "Pour les dates, utilise UNIQUEMENT datetime.datetime et datetime.timedelta. "
@@ -375,7 +408,7 @@ class IsSearchGeneral(models.Model):
             "  PAS ('create_date', '<', '2026-01-01') ni ('create_date', '<=', '2025-12-31') en plus. "
             "- 'depuis janvier' signifie >= le 1er janvier de l'année en cours. "
             "- Utilise l'année exacte mentionnée : 'depuis 2019' NE signifie PAS >= '2018-01-01'. "
-         ) % fields.Date.today().strftime('%Y-%m-%d')
+         ) % fields.Date.today().strftime('%Y-%m-%d') + self._get_contexte_metier()
 
 
 
@@ -388,7 +421,7 @@ class IsSearchGeneral(models.Model):
         ) % (model_name, fields_desc, self.question)
 
         vllm = self.env['is.vllm']
-        result = vllm.vllm_send_prompt(prompt, system_prompt=system_prompt)
+        result = vllm.vllm_send_prompt(prompt, system_prompt=system_prompt, temperature=TEMPERATURE_RECHERCHE)
         return result
 
     def _ask_vllm_for_view_type(self):
@@ -409,7 +442,7 @@ class IsSearchGeneral(models.Model):
         ) % self.question
 
         vllm = self.env['is.vllm']
-        result = vllm.vllm_send_prompt(prompt, system_prompt=system_prompt)
+        result = vllm.vllm_send_prompt(prompt, system_prompt=system_prompt, temperature=TEMPERATURE_RECHERCHE)
         return result
 
     def _ask_vllm_for_measure(self, model_name):
@@ -431,7 +464,7 @@ class IsSearchGeneral(models.Model):
             "Quel champ utiliser comme mesure ?"
         ) % (model_name, fields_desc, self.question)
         vllm = self.env['is.vllm']
-        return vllm.vllm_send_prompt(prompt, system_prompt=system_prompt)
+        return vllm.vllm_send_prompt(prompt, system_prompt=system_prompt, temperature=TEMPERATURE_RECHERCHE)
 
     def _ask_vllm_for_group_by(self, model_name):
         """Demande à VLLM de déterminer le regroupement approprié pour les vues graph/pivot."""
@@ -482,7 +515,7 @@ class IsSearchGeneral(models.Model):
             ) % (model_name, fields_desc, self.question)
 
         vllm = self.env['is.vllm']
-        result = vllm.vllm_send_prompt(prompt, system_prompt=system_prompt)
+        result = vllm.vllm_send_prompt(prompt, system_prompt=system_prompt, temperature=TEMPERATURE_RECHERCHE)
         return result
 
     def action_search(self):
@@ -511,6 +544,11 @@ class IsSearchGeneral(models.Model):
 
             # Vérifier que le modèle existe
             model_rec = self.env['ir.model'].sudo().search([('model', '=', candidate)], limit=1)
+            if not model_rec and candidate.startswith('is.'):
+                # Préfixe 'is.' ajouté à tort par l'IA (ex: is.product.template)
+                model_rec = self.env['ir.model'].sudo().search([('model', '=', candidate[3:])], limit=1)
+                if model_rec:
+                    candidate = model_rec.model
             if not model_rec:
                 raise UserError(
                     "VLLM a proposé le modèle '%s' mais il n'existe pas dans Odoo.\n\n"
@@ -542,7 +580,7 @@ class IsSearchGeneral(models.Model):
                 "Domaine proposé :\n%s" % (validation['error'], domain_str)
             )
 
-        self.domain = self._corriger_codes(model_name, validation['domain'])
+        self.domain = self._corriger_depuis(self._corriger_codes(model_name, validation['domain']))
         elapsed = time.time() - start
         self.temps_reponse = round(elapsed, 1)
 
@@ -664,7 +702,7 @@ class IsSearchGeneral(models.Model):
                 "Domaine proposé :\n%s" % (validation['error'], domain_str)
             )
 
-        self.domain = self._corriger_codes(model_name, validation['domain'])
+        self.domain = self._corriger_depuis(self._corriger_codes(model_name, validation['domain']))
         
         # Étape 2 : Recalculer le group_by si view_type est graph/pivot
         if self.view_type in ('graph', 'pivot'):
